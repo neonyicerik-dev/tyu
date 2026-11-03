@@ -56,16 +56,38 @@ jobs:
           Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
           Write-Host "Tailscale kuruldu."
 
-          Stop-Service -Name "Tailscale" -Force
+          # Servis tamamen ayaga kalksin
+          $svc = $null
+          for ($i = 0; $i -lt 30; $i++) {
+              $svc = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+              if ($svc -and $svc.Status -eq 'Running') { break }
+              Start-Sleep -Seconds 2
+          }
+          Start-Sleep -Seconds 3
 
           $savedState = "C:\server-data\ts-state"
           if (Test-Path $savedState) {
               Write-Host "Kayitli Tailscale durumu yukleniyor..."
+
+              # Servisi durdur, olmazsa sureci zorla kapat
+              try {
+                  Stop-Service -Name "Tailscale" -Force -ErrorAction Stop
+                  (Get-Service -Name "Tailscale").WaitForStatus('Stopped', '00:00:20')
+              } catch {
+                  Write-Host "Stop-Service basarisiz, surec zorla kapatiliyor: $_"
+                  taskkill /F /IM tailscaled.exe 2>$null
+                  Start-Sleep -Seconds 3
+              }
+
               Copy-Item -Path "$savedState\*" -Destination "C:\ProgramData\Tailscale" -Recurse -Force
+
+              Start-Service -Name "Tailscale"
+              (Get-Service -Name "Tailscale").WaitForStatus('Running', '00:00:30')
+          } else {
+              Write-Host "Kayitli durum yok, ilk calistirma. Servis zaten calisiyor."
           }
 
-          Start-Service -Name "Tailscale"
-          Remove-Item $installerPath -Force
+          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
 
       - name: Tailscale Baglantisi Kur ve IP.json Olustur
         run: |
