@@ -10,7 +10,7 @@ permissions:
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 360 
+    timeout-minutes: 360
 
     steps:
       - name: Depoyu Klonla
@@ -26,100 +26,37 @@ jobs:
       - name: Temel RDP Ayarlarini Yapilandir
         run: |
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          # NLA acik (guvenlik icin)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 2 -Force
 
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          # Bore yerel olarak 127.0.0.1:3389'a baglandigi icin 3389 icin dis firewall kurali gerekmez
           netsh advfirewall firewall add rule name="BlueMap-Web" dir=in action=allow protocol=TCP localport=8100
 
           Restart-Service -Name TermService -Force
           Write-Host "RDP ayarlari tamamlandi."
 
       - name: RDP Kullanicisi Olustur
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          $password = "97ymHPc7k4tM"
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+              Write-Host "HATA: RDP_PASSWORD secret'i tanimli degil."
+              exit 1
+          }
+          $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
           New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
           Add-LocalGroupMember -Group "Administrators" -Member "RDP"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-
-          echo "RDP_CREDS=Kullanici: RDP | Sifre: $password" >> $env:GITHUB_ENV
           Write-Host "RDP kullanicisi olusturuldu."
 
-      - name: Tailscale Kur
+      - name: Bore Indir
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-          Write-Host "Tailscale indiriliyor..."
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Write-Host "Tailscale kuruldu."
-
-          # Servis tamamen ayaga kalksin
-          $svc = $null
-          for ($i = 0; $i -lt 30; $i++) {
-              $svc = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
-              if ($svc -and $svc.Status -eq 'Running') { break }
-              Start-Sleep -Seconds 2
-          }
-          Start-Sleep -Seconds 3
-
-          $savedState = "C:\server-data\ts-state"
-          if (Test-Path $savedState) {
-              Write-Host "Kayitli Tailscale durumu yukleniyor..."
-
-              # Servisi durdur, olmazsa sureci zorla kapat
-              try {
-                  Stop-Service -Name "Tailscale" -Force -ErrorAction Stop
-                  (Get-Service -Name "Tailscale").WaitForStatus('Stopped', '00:00:20')
-              } catch {
-                  Write-Host "Stop-Service basarisiz, surec zorla kapatiliyor: $_"
-                  taskkill /F /IM tailscaled.exe 2>$null
-                  Start-Sleep -Seconds 3
-              }
-
-              Copy-Item -Path "$savedState\*" -Destination "C:\ProgramData\Tailscale" -Recurse -Force
-
-              Start-Service -Name "Tailscale"
-              (Get-Service -Name "Tailscale").WaitForStatus('Running', '00:00:30')
-          } else {
-              Write-Host "Kayitli durum yok, ilk calistirma. Servis zaten calisiyor."
-          }
-
-          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
-
-      - name: Tailscale Baglantisi Kur ve IP.json Olustur
-        run: |
-          Write-Host "Tailscale baglantisi kuruluyor..."
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-rdp-server
-
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
-          }
-
-          if (-not $tsIP) {
-              Write-Host "HATA: Tailscale IP alinamadi, cikiliyor."
-              exit 1
-          }
-          Write-Host "Tailscale IP: $tsIP"
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-
-          $serverDir = "C:\server-data"
-          if (-not (Test-Path $serverDir)) { New-Item -ItemType Directory -Force -Path $serverDir }
-
-          $jsonContent = @{
-              TailscaleIP   = $tsIP;
-              Hostname      = "gh-rdp-server";
-              SonGuncelleme = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
-          } | ConvertTo-Json
-
-          Set-Content -Path "$serverDir\ip.json" -Value $jsonContent
-          Write-Host "ip.json dosyasi olusturuldu."
+          $url = "https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\bore.zip"
+          Expand-Archive "$env:TEMP\bore.zip" -DestinationPath C:\bore -Force
+          Remove-Item "$env:TEMP\bore.zip" -Force -ErrorAction SilentlyContinue
+          Write-Host "Bore indirildi."
 
       - name: Chrome Varsayilan Tarayici Yap ve Antigravity Indir
         run: |
@@ -133,14 +70,13 @@ jobs:
 
           if (Test-Path $chromePath) {
               Start-Process $chromePath -ArgumentList "--make-default-browser" -Wait -ErrorAction SilentlyContinue
-              
-              # Tıklanan linklerin Edge yerine Chrome ile açılmasını zorlamak için HTTP/HTTPS protokollerini kayit defterinden değiştiriyoruz
+
               $cmd = "`"$chromePath`" -- `"%1`""
               New-Item -Path "HKLM:\SOFTWARE\Classes\http\shell\open\command" -Force | Out-Null
               Set-ItemProperty -Path "HKLM:\SOFTWARE\Classes\http\shell\open\command" -Name "(default)" -Value $cmd -Force
               New-Item -Path "HKLM:\SOFTWARE\Classes\https\shell\open\command" -Force | Out-Null
               Set-ItemProperty -Path "HKLM:\SOFTWARE\Classes\https\shell\open\command" -Name "(default)" -Value $cmd -Force
-              
+
               Write-Host "Chrome varsayilan tarayici olarak ayarlandi ve link yonlendirmeleri tamamlandi."
           } else {
               Write-Host "UYARI: Chrome bulunamadi, varsayilan tarayici ayarlanamadi."
@@ -148,13 +84,11 @@ jobs:
 
           # --- Antigravity indir ve kur ---
           Write-Host "Antigravity indiriliyor..."
-          
+
           try {
-              # Google'in statik linkleri sık sık zaman asimina ugradigi icin en garanti yontem olan Chocolatey ile kuruyoruz
               choco install antigravity -y --no-progress
               Write-Host "Antigravity indirildi ve otomatik olarak kuruldu."
 
-              # Kurulum sonrasi uygulamayi baslat (RDP ile baglaninca ekranda acik olmasi icin)
               $agPaths = @(
                   "$env:LOCALAPPDATA\Programs\Antigravity\Antigravity.exe",
                   "C:\Program Files\Antigravity\Antigravity.exe",
@@ -172,23 +106,73 @@ jobs:
               Write-Host "Manuel indirme linki: https://antigravity.google/download"
           }
 
-      - name: Baglanti Dongusu
+      - name: Bore Tuneli ve Baglanti Dongusu
         run: |
+          $serverDir = "C:\server-data"
+          if (-not (Test-Path $serverDir)) { New-Item -ItemType Directory -Force -Path $serverDir | Out-Null }
+
+          function Start-BoreTunnel {
+              Remove-Item C:\bore\out.txt, C:\bore\err.txt -Force -ErrorAction SilentlyContinue
+              $proc = Start-Process C:\bore\bore.exe `
+                  -ArgumentList "local", "3389", "--to", "bore.pub" `
+                  -RedirectStandardOutput C:\bore\out.txt `
+                  -RedirectStandardError C:\bore\err.txt `
+                  -WindowStyle Hidden -PassThru
+
+              $addr = $null
+              for ($i = 0; $i -lt 20 -and -not $addr; $i++) {
+                  Start-Sleep -Seconds 3
+                  $log = (Get-Content C:\bore\out.txt, C:\bore\err.txt -ErrorAction SilentlyContinue) -join "`n"
+                  if ($log -match 'bore\.pub:(\d+)') { $addr = "bore.pub:$($Matches[1])" }
+              }
+              return @{ Proc = $proc; Addr = $addr }
+          }
+
+          function Save-Address($addr) {
+              @{
+                  RdpAddress    = $addr
+                  SonGuncelleme = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+              } | ConvertTo-Json | Set-Content "$serverDir\ip.json"
+          }
+
+          $t = Start-BoreTunnel
+          if (-not $t.Addr) {
+              Write-Host "HATA: bore adresi alinamadi."
+              Get-Content C:\bore\out.txt, C:\bore\err.txt -ErrorAction SilentlyContinue
+              exit 1
+          }
+          Save-Address $t.Addr
+
           Write-Host "=========================================="
-          Write-Host "TAILSCALE IP  : $env:TAILSCALE_IP"
-          Write-Host "KULLANICI ADI : RDP"
-          Write-Host "SIFRE         : 97ymHPc7k4tM"
+          Write-Host "RDP ADRESI : $($t.Addr)"
+          Write-Host "KULLANICI  : RDP"
+          Write-Host "SIFRE      : RDP_PASSWORD secret'inda"
           Write-Host "=========================================="
 
-          # 5 saat 40 dakika = 20400 saniye (5 * 3600 + 40 * 60)
+          # 5 saat 40 dakika = 20400 saniye
           $timeout  = 20400
-          $interval = 300
+          $interval = 60
           $elapsed  = 0
-          
+
           while ($elapsed -lt $timeout) {
-              Write-Host "[$(Get-Date -Format 'HH:mm:ss')] RDP Aktif... Kalan sure: $(($timeout - $elapsed) / 60) dakika."
               Start-Sleep -Seconds $interval
               $elapsed += $interval
+
+              # Tunel dusmusse yeniden ac
+              if ($t.Proc.HasExited) {
+                  Write-Host "UYARI: Bore kapandi, yeniden baslatiliyor..."
+                  $t = Start-BoreTunnel
+                  if ($t.Addr) {
+                      Save-Address $t.Addr
+                      Write-Host "YENI RDP ADRESI : $($t.Addr)"
+                  } else {
+                      Write-Host "UYARI: Yeni adres alinamadi, tekrar denenecek."
+                  }
+              }
+
+              if ($elapsed % 300 -eq 0) {
+                  Write-Host "[$(Get-Date -Format 'HH:mm:ss')] RDP Aktif ($($t.Addr))... Kalan sure: $(($timeout - $elapsed) / 60) dakika."
+              }
           }
           Write-Host "Zaman asimi (5 saat 40 dakika) doldu, is akisi sonlandiriliyor."
 
@@ -196,17 +180,10 @@ jobs:
         if: always()
         run: |
           Write-Host "Islemler kapatiliyor..."
-          Stop-Process -Name "java"       -Force -ErrorAction SilentlyContinue
-          Stop-Process -Name "tailscale*" -Force -ErrorAction SilentlyContinue
-          Stop-Service -Name "Tailscale"  -Force -ErrorAction SilentlyContinue
-
+          Stop-Process -Name "java" -Force -ErrorAction SilentlyContinue
+          Stop-Process -Name "bore" -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 5
-
-          $savePath = "C:\server-data\ts-state"
-          if (-not (Test-Path $savePath)) { New-Item -ItemType Directory -Force -Path $savePath }
-
-          Copy-Item -Path "C:\ProgramData\Tailscale\*" -Destination $savePath -Recurse -Force -ErrorAction SilentlyContinue
-          Write-Host "Tailscale durumu kaydedildi."
+          Write-Host "Islemler kapatildi."
 
       - name: Yedegi Yukle
         if: always()
