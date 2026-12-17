@@ -16,12 +16,22 @@ jobs:
       - name: Depoyu Klonla
         uses: actions/checkout@v4
 
+      # download-artifact@v4 varsayilan olarak yalniz AYNI calistirmanin artifact'ini indirir.
+      # Onceki calistirmanin yedegi icin gh ile son gecerli yedek bulunur.
       - name: Sunucu Verisini Geri Yukle
-        uses: actions/download-artifact@v4
-        with:
-          name: server-backup
-          path: C:\server-data
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\server-data | Out-Null
+          $runId = gh api "repos/$env:GH_REPO/actions/artifacts?name=server-backup&per_page=10" --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id'
+          if ([string]::IsNullOrWhiteSpace($runId) -or $runId -eq 'null') {
+              Write-Host "Onceki yedek yok."
+              exit 0
+          }
+          gh run download $runId -n server-backup -D C:\server-data
+          Write-Host "Yedek geri yuklendi (run $runId)."
 
       - name: Temel RDP Ayarlarini Yapilandir
         run: |
@@ -34,6 +44,10 @@ jobs:
           netsh advfirewall firewall add rule name="BlueMap-Web" dir=in action=allow protocol=TCP localport=8100
 
           Restart-Service -Name TermService -Force
+          Start-Sleep -Seconds 5
+          Get-Service TermService | Format-Table Status, Name -AutoSize
+          $l = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
+          if ($l) { Write-Host "3389 dinleniyor." } else { Write-Host "UYARI: 3389 dinlenmiyor." }
           Write-Host "RDP ayarlari tamamlandi."
 
       - name: RDP Kullanicisi Olustur
@@ -44,11 +58,15 @@ jobs:
               Write-Host "HATA: RDP_PASSWORD secret'i tanimli degil."
               exit 1
           }
-          $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
-          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          # Secret yapistirilirken sona eklenen bosluk/satir sonu giris hatasina yol acar
+          $pw = $env:RDP_PASSWORD.Trim()
+          Write-Host ("Parola uzunlugu: " + $pw.Length + " karakter (ham: " + $env:RDP_PASSWORD.Length + ")")
+          $securePass = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires -PasswordNeverExpires | Out-Null
           Add-LocalGroupMember -Group "Administrators" -Member "RDP"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-          Write-Host "RDP kullanicisi olusturuldu."
+          net user RDP
+          Write-Host "RDP kullanicisi olusturuldu. Kullanici adi: RDP (olmazsa .\RDP dene)"
 
       - name: Bore Indir
         run: |
@@ -58,49 +76,36 @@ jobs:
           Remove-Item "$env:TEMP\bore.zip" -Force -ErrorAction SilentlyContinue
           Write-Host "Bore indirildi."
 
+      # Takilirsa tunel adimi hic baslamasin diye: sure siniri + hata olsa da devam
       - name: Chrome Varsayilan Tarayici Yap ve Antigravity Indir
+        timeout-minutes: 5
+        continue-on-error: true
         run: |
-          # --- Chrome'u varsayilan tarayici olarak ayarla ---
           Write-Host "Chrome varsayilan tarayici yapiliyor..."
-
           $chromePath = "C:\Program Files\Google\Chrome\Application\chrome.exe"
           if (-not (Test-Path $chromePath)) {
               $chromePath = "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
           }
 
           if (Test-Path $chromePath) {
-              Start-Process $chromePath -ArgumentList "--make-default-browser" -Wait -ErrorAction SilentlyContinue
+              # -Wait yerine en fazla 20 sn bekle (Chrome kapanmazsa adim takilmasin)
+              $p = Start-Process $chromePath -ArgumentList "--make-default-browser" -PassThru -ErrorAction SilentlyContinue
+              if ($p) { $null = $p.WaitForExit(20000) }
 
               $cmd = "`"$chromePath`" -- `"%1`""
               New-Item -Path "HKLM:\SOFTWARE\Classes\http\shell\open\command" -Force | Out-Null
               Set-ItemProperty -Path "HKLM:\SOFTWARE\Classes\http\shell\open\command" -Name "(default)" -Value $cmd -Force
               New-Item -Path "HKLM:\SOFTWARE\Classes\https\shell\open\command" -Force | Out-Null
               Set-ItemProperty -Path "HKLM:\SOFTWARE\Classes\https\shell\open\command" -Name "(default)" -Value $cmd -Force
-
-              Write-Host "Chrome varsayilan tarayici olarak ayarlandi ve link yonlendirmeleri tamamlandi."
+              Write-Host "Chrome varsayilan tarayici olarak ayarlandi."
           } else {
               Write-Host "UYARI: Chrome bulunamadi, varsayilan tarayici ayarlanamadi."
           }
 
-          # --- Antigravity indir ve kur ---
           Write-Host "Antigravity indiriliyor..."
-
           try {
               choco install antigravity -y --no-progress
-              Write-Host "Antigravity indirildi ve otomatik olarak kuruldu."
-
-              $agPaths = @(
-                  "$env:LOCALAPPDATA\Programs\Antigravity\Antigravity.exe",
-                  "C:\Program Files\Antigravity\Antigravity.exe",
-                  "C:\Program Files (x86)\Antigravity\Antigravity.exe"
-              )
-              foreach ($p in $agPaths) {
-                  if (Test-Path $p) {
-                      Start-Process $p -ErrorAction SilentlyContinue
-                      Write-Host "Antigravity baslatildi. RDP ile baglaninca hazir olacak."
-                      break
-                  }
-              }
+              Write-Host "Antigravity kurulum komutu bitti."
           } catch {
               Write-Host "UYARI: Antigravity Chocolatey ile kurulamadi. Hata: $_"
               Write-Host "Manuel indirme linki: https://antigravity.google/download"
@@ -133,19 +138,28 @@ jobs:
                   RdpAddress    = $addr
                   SonGuncelleme = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
               } | ConvertTo-Json | Set-Content "$serverDir\ip.json"
+              # Adres, calistirmanin Ozet (Summary) sayfasinda da gorunsun
+              "### RDP adresi: ``$addr``  |  Kullanici: ``RDP``" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           }
 
-          $t = Start-BoreTunnel
-          if (-not $t.Addr) {
-              Write-Host "HATA: bore adresi alinamadi."
+          # bore.pub bazen yogundur; en fazla 3 deneme
+          $t = $null
+          for ($try = 1; $try -le 3; $try++) {
+              $t = Start-BoreTunnel
+              if ($t.Addr) { break }
+              Write-Host "UYARI: bore adresi alinamadi (deneme $try/3)."
               Get-Content C:\bore\out.txt, C:\bore\err.txt -ErrorAction SilentlyContinue
+              if (-not $t.Proc.HasExited) { Stop-Process -Id $t.Proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+          if (-not $t.Addr) {
+              Write-Host "HATA: bore adresi 3 denemede de alinamadi."
               exit 1
           }
           Save-Address $t.Addr
 
           Write-Host "=========================================="
           Write-Host "RDP ADRESI : $($t.Addr)"
-          Write-Host "KULLANICI  : RDP"
+          Write-Host "KULLANICI  : RDP  (olmazsa .\RDP)"
           Write-Host "SIFRE      : RDP_PASSWORD secret'inda"
           Write-Host "=========================================="
 
